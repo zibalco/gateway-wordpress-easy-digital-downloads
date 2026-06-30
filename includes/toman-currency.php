@@ -1,12 +1,16 @@
 <?php
 
+if ( ! defined( 'ABSPATH' ) ) {
+	exit;
+}
+
 /**
  * Add Toman currency for EDD
  *
  * @param 				array $currencies Currencies list
  * @return 				array
  */
-if ( ! function_exists('irg_add_toman_currency')):
+if ( ! function_exists( 'zibal_add_tomain_currency' ) ) :
 function zibal_add_tomain_currency( $currencies ) {
 	$currencies['IRT'] = 'تومان';
 	return $currencies;
@@ -19,12 +23,14 @@ add_filter( 'edd_currencies', 'zibal_add_tomain_currency' );
  */
 add_filter( 'edd_sanitize_amount_decimals', function( $decimals ) {
 	
-	$currency = function_exists('edd_get_currency') ? edd_get_currency() : '';
+	$currency = function_exists( 'edd_get_currency' ) ? edd_get_currency() : '';
 	
 	global $edd_options;
 	
-	if ( $edd_options['currency'] == 'IRT' || $currency == 'IRT' || $edd_options['currency'] == 'RIAL' || $currency == 'RIAL' ) {
-		return $decimals = 0;
+	$selected_currency = isset( $edd_options['currency'] ) ? $edd_options['currency'] : '';
+	
+	if ( 'IRT' === $selected_currency || 'IRT' === $currency || 'RIAL' === $selected_currency || 'RIAL' === $currency ) {
+		return 0;
 	}
 
 	return $decimals;
@@ -32,12 +38,14 @@ add_filter( 'edd_sanitize_amount_decimals', function( $decimals ) {
 
 add_filter( 'edd_format_amount_decimals', function( $decimals ) {
 	
-	$currency = function_exists('edd_get_currency') ? edd_get_currency() : '';
+	$currency = function_exists( 'edd_get_currency' ) ? edd_get_currency() : '';
 	
 	global $edd_options;
 	
-	if ( $edd_options['currency'] == 'IRT' || $currency == 'IRT' || $edd_options['currency'] == 'RIAL' || $currency == 'RIAL' ) {
-		return $decimals = 0;
+	$selected_currency = isset( $edd_options['currency'] ) ? $edd_options['currency'] : '';
+	
+	if ( 'IRT' === $selected_currency || 'IRT' === $currency || 'RIAL' === $selected_currency || 'RIAL' === $currency ) {
+		return 0;
 	}
 	
 	return $decimals;

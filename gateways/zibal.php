@@ -1,28 +1,26 @@
 <?php
 /**
- * Zibal Gateway for Easy Digital Downloads
+ * Zibal Gateway for Easy Digital Downloads.
  */
-if ( ! defined( 'ABSPATH' ) ) exit;
+
+if ( ! defined( 'ABSPATH' ) ) {
+	exit;
+}
 
 if ( ! class_exists( 'EDD_Zibal_Gateway' ) ) :
 
-
 class EDD_Zibal_Gateway {
 	/**
-	 * Gateway keyname
+	 * Gateway keyname.
 	 *
-	 * @var 				string
+	 * @var string
 	 */
-	public $keyname;
+	public $keyname = 'zibal';
 
 	/**
-	 * Initialize gateway and hook
-	 *
-	 * @return 				void
+	 * Register gateway hooks.
 	 */
 	public function __construct() {
-		$this->keyname = 'zibal';
-
 		add_filter( 'edd_payment_gateways', array( $this, 'add' ) );
 		add_action( $this->format( 'edd_{key}_cc_form' ), array( $this, 'cc_form' ) );
 		add_action( $this->format( 'edd_gateway_{key}' ), array( $this, 'process' ) );
@@ -30,267 +28,766 @@ class EDD_Zibal_Gateway {
 		add_filter( 'edd_settings_gateways', array( $this, 'settings' ) );
 
 		add_action( 'edd_payment_receipt_after', array( $this, 'receipt' ) );
-
+		add_action( 'edd_view_order_details_totals_after', array( $this, 'admin_order_details' ) );
+		add_action( 'edd_view_order_details_payment_meta_after', array( $this, 'admin_order_details' ) );
+		add_action( 'add_meta_boxes', array( $this, 'add_legacy_payment_meta_box' ) );
 		add_action( 'init', array( $this, 'listen' ) );
 	}
 
 	/**
-	 * Add gateway to list
+	 * Add gateway to EDD.
 	 *
-	 * @param 				array $gateways Gateways array
-	 * @return 				array
+	 * @param array $gateways Gateways array.
+	 * @return array
 	 */
 	public function add( $gateways ) {
 		global $edd_options;
 
 		$gateways[ $this->keyname ] = array(
-			'checkout_label' 		=>	isset( $edd_options['zibal_label'] ) ? $edd_options['zibal_label'] : 'پرداخت آنلاین زیبال',
-			'admin_label' 			=>	'زیبال'
+			'checkout_label' => ! empty( $edd_options['zibal_label'] ) ? sanitize_text_field( $edd_options['zibal_label'] ) : 'پرداخت آنلاین زیبال',
+			'admin_label'    => 'زیبال',
 		);
 
 		return $gateways;
 	}
 
 	/**
-	 * CC Form
-	 * We don't need it anyway.
-	 *
-	 * @return 				bool
+	 * Zibal does not need a credit-card form.
 	 */
 	public function cc_form() {
 		return;
 	}
 
 	/**
-	 * Process the payment
-	 * 
-	 * @param 				array $purchase_data
-	 * @return 				void
+	 * Process payment and redirect customer to Zibal.
+	 *
+	 * @param array $purchase_data Purchase data.
+	 * @return void
 	 */
 	public function process( $purchase_data ) {
 		global $edd_options;
-		@ session_start();
-		$payment = $this->insert_payment( $purchase_data );
 
-		if ( $payment ) {
+		$payment_id = $this->insert_payment( $purchase_data );
 
-			$zibaldirect = ( isset( $edd_options[ $this->keyname . '_zibaldirect' ] ) ? $edd_options[ $this->keyname . '_zibaldirect' ] : false );
-			if ( $zibaldirect )
-				$redirect = 'https://gateway.zibal.ir/start/%s/direct';
-			else
-			$redirect = 'https://gateway.zibal.ir/start/%s';
-
-			$merchant = ( isset( $edd_options[ $this->keyname . '_merchant' ] ) ? $edd_options[ $this->keyname . '_merchant' ] : '' );
-			$desc = 'پرداخت شماره #' . $payment;
-			$callback = add_query_arg( 'verify_' . $this->keyname, '1', get_permalink( $edd_options['success_page'] ) );
-
-			$amount = intval( $purchase_data['price'] );
-			if ( edd_get_currency() == 'IRT' )
-				$amount = $amount * 10; // Return back to original one.
-
-			$data = json_encode( array(
-				'merchant' 			=>	$merchant,
-				'amount' 				=>	$amount,
-				'description' 			=>	$desc,
-				'callbackUrl' 			=>	$callback
-			) );
-
-			$ch = curl_init( 'https://gateway.zibal.ir/v1/request' );
-			curl_setopt( $ch, CURLOPT_USERAGENT, 'Zibal Rest Api v1' );
-			curl_setopt( $ch, CURLOPT_CUSTOMREQUEST, 'POST' );
-			curl_setopt( $ch, CURLOPT_POSTFIELDS, $data );
-			curl_setopt( $ch, CURLOPT_RETURNTRANSFER, true );
-			curl_setopt( $ch, CURLOPT_HTTPHEADER, [ 'Content-Type: application/json', 'Content-Length: ' . strlen( $data ) ] );
-			
-			$result = curl_exec( $ch );
-			$err = curl_error( $ch );
-			if ( $err ) {
-				edd_insert_payment_note( $payment, 'کد خطا: CURL#' . $err );
-				edd_update_payment_status( $payment, 'failed' );
-				edd_set_error( 'zibal_connect_error', 'در اتصال به درگاه مشکلی پیش آمد.' );
-				edd_send_back_to_checkout();
-				return false;
-			}
-
-			$result = json_decode( $result, true );
-			curl_close( $ch );
-
-			if ( $result['result'] == 100 ) {
-				edd_insert_payment_note( $payment, 'کد تراکنش زیبال: ' . $result['trackId'] );
-				edd_update_payment_meta( $payment, 'zibal_track_id', $result['trackId'] );
-				$_SESSION['zibal_payment'] = $payment;
-
-				wp_redirect( sprintf( $redirect, $result['trackId'] ) );
-			} else {
-				edd_insert_payment_note( $payment, 'کدخطا: ' . $result['result'] );
-				edd_insert_payment_note( $payment, 'علت خطا: ' . ( $result['message'] ) );
-				edd_update_payment_status( $payment, 'failed' );
-
-				edd_set_error( 'zibal_connect_error', 'در اتصال به درگاه مشکلی پیش آمد. علت: ' . ( $result['result'] ) );
-				edd_send_back_to_checkout();
-			}
-		} else {
-			edd_send_back_to_checkout( '?payment-mode=' . $purchase_data['post_data']['edd-gateway'] );
+		if ( ! $payment_id ) {
+			edd_set_error( 'zibal_payment_error', 'امکان ثبت سفارش برای اتصال به درگاه زیبال وجود ندارد.' );
+			edd_send_back_to_checkout( '?payment-mode=' . rawurlencode( $purchase_data['post_data']['edd-gateway'] ?? $this->keyname ) );
+			return;
 		}
+
+		$merchant = ! empty( $edd_options[ $this->keyname . '_merchant' ] ) ? sanitize_text_field( $edd_options[ $this->keyname . '_merchant' ] ) : '';
+		if ( '' === $merchant ) {
+			$this->add_zibal_order_log(
+				$payment_id,
+				'خطای تنظیمات زیبال',
+				array(
+					'context' => 'request',
+					'message' => 'مرچنت‌کد زیبال تنظیم نشده است.',
+				)
+			);
+			edd_update_payment_status( $payment_id, 'failed' );
+			edd_set_error( 'zibal_merchant_error', 'امکان اتصال به درگاه پرداخت وجود ندارد. لطفا با پشتیبانی تماس بگیرید.' );
+			edd_send_back_to_checkout();
+			return;
+		}
+
+		$amount   = $this->amount_to_rial( $purchase_data['price'] );
+		$callback = add_query_arg(
+			array(
+				'verify_' . $this->keyname => '1',
+				'payment_id'              => $payment_id,
+			),
+			get_permalink( $edd_options['success_page'] )
+		);
+
+		$response = $this->api_request(
+			'https://gateway.zibal.ir/v1/request',
+			array(
+				'merchant'    => $merchant,
+				'amount'      => $amount,
+				'description' => sprintf( 'پرداخت شماره #%d', $payment_id ),
+				'callbackUrl' => $callback,
+			)
+		);
+
+		if ( is_wp_error( $response ) ) {
+			$this->add_zibal_order_log(
+				$payment_id,
+				'خطای ارتباط با زیبال هنگام ساخت تراکنش',
+				array(
+					'context' => 'request',
+					'code'    => $response->get_error_code(),
+					'message' => $response->get_error_message(),
+				)
+			);
+			edd_update_payment_status( $payment_id, 'failed' );
+			edd_set_error( 'zibal_connect_error', 'در اتصال به درگاه زیبال مشکلی پیش آمد. لطفا دوباره تلاش کنید.' );
+			edd_send_back_to_checkout();
+			return;
+		}
+
+		if ( isset( $response['result'] ) && 100 === (int) $response['result'] && ! empty( $response['trackId'] ) ) {
+			$track_id = sanitize_text_field( (string) $response['trackId'] );
+			edd_update_payment_meta( $payment_id, 'zibal_track_id', $track_id );
+			edd_insert_payment_note( $payment_id, 'کاربر وارد درگاه زیبال شد. trackId: ' . $track_id );
+
+			$redirect = ! empty( $edd_options[ $this->keyname . '_zibaldirect' ] )
+				? 'https://gateway.zibal.ir/start/%s/direct'
+				: 'https://gateway.zibal.ir/start/%s';
+
+			wp_redirect( esc_url_raw( sprintf( $redirect, rawurlencode( $track_id ) ) ) );
+			exit;
+		}
+
+		$this->store_zibal_error( $payment_id, $response, 'request' );
+		edd_update_payment_status( $payment_id, 'failed' );
+		edd_set_error( 'zibal_request_error', $this->get_customer_error_message( $response ) );
+		edd_send_back_to_checkout();
 	}
 
 	/**
-	 * Verify the payment
+	 * Verify Zibal payment callback.
 	 *
-	 * @return 				void
+	 * @return void
 	 */
 	public function verify() {
 		global $edd_options;
 
-		if ( isset( $_GET['trackId'] ) ) {
-			$authority = sanitize_text_field( $_GET['trackId'] );
-			@ session_start();
-			$payment = edd_get_payment( $_SESSION['zibal_payment'] );
-			unset( $_SESSION['zibal_payment'] );
-			if ( ! $payment ) {
-				wp_die( 'رکورد پرداخت موردنظر وجود ندارد!' );
-			}
-			if ( $payment->status == 'complete' ) return false;
-
-			$amount = intval( edd_get_payment_amount( $payment->ID ) );
-			if ( edd_get_currency() == 'IRT' )
-				$amount = $amount * 10; // Return back to original one.
-
-			$merchant = ( isset( $edd_options[ $this->keyname . '_merchant' ] ) ? $edd_options[ $this->keyname . '_merchant' ] : '' );
-
-			$data = json_encode( array(
-				'merchant' 			=>	$merchant,
-				'trackId' 				=>	$authority
-			) );
-
-			$ch = curl_init( 'https://gateway.zibal.ir/v1/verify' );
-			curl_setopt( $ch, CURLOPT_USERAGENT, 'Zibal Rest Api v1' );
-			curl_setopt( $ch, CURLOPT_CUSTOMREQUEST, 'POST' );
-			curl_setopt( $ch, CURLOPT_POSTFIELDS, $data );
-			curl_setopt( $ch, CURLOPT_RETURNTRANSFER, true );
-			curl_setopt( $ch, CURLOPT_HTTPHEADER, [ 'Content-Type: application/json', 'Content-Length: ' . strlen( $data ) ] );
-			
-			$result = curl_exec( $ch );
-			curl_close( $ch );
-			$result = json_decode( $result, true );
-
-			edd_empty_cart();
-
-			if ( version_compare( EDD_VERSION, '2.1', '>=' ) )
-				edd_set_payment_transaction_id( $payment->ID, $authority );
-
-			if ( $result['result'] == 100 ) {
-				edd_insert_payment_note( $payment->ID, 'شماره تراکنش بانکی: ' . $result['trackId'] );
-				edd_update_payment_meta( $payment->ID, 'zibal_refnum', $result['trackId'] );
-				edd_update_payment_status( $payment->ID, 'publish' );
-				edd_send_to_success_page();
-			} else {
-				edd_update_payment_status( $payment->ID, 'failed' );
-				wp_redirect( get_permalink( $edd_options['failure_page'] ) );
-			}
+		if ( empty( $_GET['trackId'] ) ) {
+			return;
 		}
+
+		$raw_track_id = wp_unslash( $_GET['trackId'] );
+		if ( ! is_scalar( $raw_track_id ) ) {
+			return;
+		}
+
+		$track_id = sanitize_text_field( (string) $raw_track_id );
+		if ( '' === $track_id ) {
+			return;
+		}
+
+		$payment_id = $this->get_callback_payment_id( $track_id );
+		$payment    = $payment_id ? edd_get_payment( $payment_id ) : false;
+
+		if ( ! $payment ) {
+			wp_die( esc_html__( 'رکورد پرداخت موردنظر وجود ندارد!', 'edd-zibal' ) );
+		}
+
+		if ( 'complete' === $payment->status || 'publish' === $payment->status ) {
+			edd_send_to_success_page();
+			return;
+		}
+
+		$merchant = ! empty( $edd_options[ $this->keyname . '_merchant' ] ) ? sanitize_text_field( $edd_options[ $this->keyname . '_merchant' ] ) : '';
+		$response = $this->api_request(
+			'https://gateway.zibal.ir/v1/verify',
+			array(
+				'merchant' => $merchant,
+				'trackId'  => $track_id,
+			)
+		);
+
+		if ( function_exists( 'edd_empty_cart' ) ) {
+			edd_empty_cart();
+		}
+
+		if ( is_wp_error( $response ) ) {
+			$this->add_zibal_order_log(
+				$payment_id,
+				'خطای ارتباط با زیبال هنگام تایید پرداخت',
+				array(
+					'context' => 'verify',
+					'trackId' => $track_id,
+					'code'    => $response->get_error_code(),
+					'message' => $response->get_error_message(),
+				)
+			);
+			edd_update_payment_status( $payment_id, 'failed' );
+			edd_set_error( 'zibal_verify_error', 'در تایید پرداخت زیبال مشکلی پیش آمد. لطفا با پشتیبانی تماس بگیرید.' );
+			edd_send_back_to_checkout();
+			return;
+		}
+
+		if ( isset( $response['result'] ) && 100 === (int) $response['result'] ) {
+			$this->store_successful_payment_meta( $payment_id, $response );
+
+			if ( defined( 'EDD_VERSION' ) && version_compare( EDD_VERSION, '2.1', '>=' ) && function_exists( 'edd_set_payment_transaction_id' ) ) {
+				edd_set_payment_transaction_id( $payment_id, sanitize_text_field( (string) ( $response['trackId'] ?? $track_id ) ) );
+			}
+
+			edd_update_payment_status( $payment_id, 'publish' );
+			edd_send_to_success_page();
+			return;
+		}
+
+		$this->store_zibal_error( $payment_id, $response, 'verify' );
+		edd_update_payment_status( $payment_id, 'failed' );
+		edd_set_error( 'zibal_verify_failed', $this->get_customer_error_message( $response ) );
+		edd_send_back_to_checkout();
 	}
 
 	/**
-	 * Receipt field for payment
+	 * Show successful Zibal details on receipt.
 	 *
-	 * @param 				object $payment
-	 * @return 				void
+	 * @param object $payment Payment object.
+	 * @return void
 	 */
 	public function receipt( $payment ) {
-		$refid = edd_get_payment_meta( $payment->ID, 'zibal_refid' );
-		if ( $refid ) {
-			echo '<tr class="zibal-ref-id-row ezp-field ehsaan-me"><td><strong>شماره تراکنش بانکی:</strong></td><td>' . $refid . '</td></tr>';
+		$details = $this->get_successful_payment_details( $payment->ID );
+
+		if ( empty( $details ) ) {
+			return;
+		}
+
+		foreach ( $details as $label => $value ) {
+			printf(
+				'<tr class="zibal-payment-detail-row"><td><strong>%s</strong></td><td>%s</td></tr>',
+				esc_html( $label ),
+				esc_html( $value )
+			);
 		}
 	}
 
 	/**
-	 * Gateway settings
+	 * Show Zibal details inside admin order screen.
 	 *
-	 * @param 				array $settings
-	 * @return 				array
+	 * @param int|object $payment Payment ID or object.
+	 * @return void
 	 */
-	public function settings( $settings ) {
-		return array_merge( $settings, array(
-			$this->keyname . '_header' 		=>	array(
-				'id' 			=>	$this->keyname . '_header',
-				'type' 			=>	'header',
-				'name' 			=>	'<strong>درگاه زیبال</strong>'
-			),
-			$this->keyname . '_merchant' 		=>	array(
-				'id' 			=>	$this->keyname . '_merchant',
-				'name' 			=>	'مرچنت‌کد',
-				'type' 			=>	'text',
-				'size' 			=>	'regular'
-			),
-			$this->keyname . '_zibaldirect' 		=>	array(
-				'id' 			=>	$this->keyname . '_zibaldirect',
-				'name' 			=>	'استفاده از زیبال دایرکت (نیاز به تماس با پشتیبانی)',
-				'type' 			=>	'checkbox',
-				'desc' 			=>	'استفاده از درگاه مستقیم زیبال'
-			),
-			
-			$this->keyname . '_label' 	=>	array(
-				'id' 			=>	$this->keyname . '_label',
-				'name' 			=>	'نام درگاه در صفحه پرداخت',
-				'type' 			=>	'text',
-				'size' 			=>	'regular',
-				'std' 			=>	'پرداخت آنلاین زیبال'
-			)
-		) );
+	public function admin_order_details( $payment ) {
+		if ( ! is_admin() || ! $this->current_user_can_view_payment_details() ) {
+			return;
+		}
+
+		$payment_id = is_object( $payment ) ? absint( $payment->ID ?? 0 ) : absint( $payment );
+		if ( ! $payment_id ) {
+			return;
+		}
+
+		$error = edd_get_payment_meta( $payment_id, 'zibal_error_message' );
+		if ( $error ) {
+			echo '<div class="edd-order-zibal-error postbox"><h3>خطای زیبال</h3><div class="inside">';
+			echo '<p>' . esc_html( $error ) . '</p>';
+			echo '</div></div>';
+			return;
+		}
+
+		$details = $this->get_successful_payment_details( $payment_id );
+		if ( empty( $details ) ) {
+			return;
+		}
+
+		echo '<div class="edd-order-zibal-success postbox"><h3>اطلاعات پرداخت زیبال</h3><div class="inside"><table class="widefat striped"><tbody>';
+		foreach ( $details as $label => $value ) {
+			printf( '<tr><th scope="row">%s</th><td>%s</td></tr>', esc_html( $label ), esc_html( $value ) );
+		}
+		echo '</tbody></table></div></div>';
 	}
 
 	/**
-	 * Format a string, replaces {key} with $keyname
+	 * Add legacy EDD payment meta box.
+	 */
+	public function add_legacy_payment_meta_box() {
+		add_meta_box(
+			'edd-zibal-payment-details',
+			'اطلاعات زیبال',
+			array( $this, 'render_legacy_payment_meta_box' ),
+			'edd_payment',
+			'normal',
+			'default'
+		);
+	}
+
+	/**
+	 * Render legacy EDD payment meta box.
 	 *
-	 * @param 			string $string To format
-	 * @return 			string Formatted
+	 * @param WP_Post $post Payment post.
+	 */
+	public function render_legacy_payment_meta_box( $post ) {
+		$this->admin_order_details( $post->ID );
+	}
+
+	/**
+	 * Gateway settings.
+	 *
+	 * @param array $settings Settings.
+	 * @return array
+	 */
+	public function settings( $settings ) {
+		return array_merge(
+			$settings,
+			array(
+				$this->keyname . '_header'       => array(
+					'id'   => $this->keyname . '_header',
+					'type' => 'header',
+					'name' => '<strong>درگاه زیبال</strong>',
+				),
+				$this->keyname . '_merchant'     => array(
+					'id'   => $this->keyname . '_merchant',
+					'name' => 'مرچنت‌کد',
+					'type' => 'text',
+					'size' => 'regular',
+				),
+				$this->keyname . '_zibaldirect'  => array(
+					'id'   => $this->keyname . '_zibaldirect',
+					'name' => 'استفاده از زیبال دایرکت (نیاز به تماس با پشتیبانی)',
+					'type' => 'checkbox',
+					'desc' => 'استفاده از درگاه مستقیم زیبال',
+				),
+				$this->keyname . '_label'        => array(
+					'id'   => $this->keyname . '_label',
+					'name' => 'نام درگاه در صفحه پرداخت',
+					'type' => 'text',
+					'size' => 'regular',
+					'std'  => 'پرداخت آنلاین زیبال',
+				),
+			)
+		);
+	}
+
+	/**
+	 * Listen to incoming queries.
+	 */
+	public function listen() {
+		if ( ! empty( $_GET[ 'verify_' . $this->keyname ] ) ) {
+			do_action( 'edd_verify_' . $this->keyname );
+		}
+	}
+
+	/**
+	 * Format a hook name.
+	 *
+	 * @param string $string String to format.
+	 * @return string
 	 */
 	private function format( $string ) {
 		return str_replace( '{key}', $this->keyname, $string );
 	}
 
 	/**
-	 * Inserts a payment into database
+	 * Insert a pending payment.
 	 *
-	 * @param 			array $purchase_data
-	 * @return 			int $payment_id
+	 * @param array $purchase_data Purchase data.
+	 * @return int
 	 */
 	private function insert_payment( $purchase_data ) {
 		global $edd_options;
 
-		$payment_data = array( 
-			'price' => $purchase_data['price'], 
-			'date' => $purchase_data['date'], 
-			'user_email' => $purchase_data['user_email'],
+		$payment_data = array(
+			'price'        => $purchase_data['price'],
+			'date'         => $purchase_data['date'],
+			'user_email'   => $purchase_data['user_email'],
 			'purchase_key' => $purchase_data['purchase_key'],
-			'currency' => $edd_options['currency'],
-			'downloads' => $purchase_data['downloads'],
-			'user_info' => $purchase_data['user_info'],
+			'currency'     => $edd_options['currency'],
+			'downloads'    => $purchase_data['downloads'],
+			'user_info'    => $purchase_data['user_info'],
 			'cart_details' => $purchase_data['cart_details'],
-			'status' => 'pending'
+			'gateway'      => $this->keyname,
+			'status'       => 'pending',
 		);
 
-		// record the pending payment
-		$payment = edd_insert_payment( $payment_data );
-
-		return $payment;
+		return absint( edd_insert_payment( $payment_data ) );
 	}
 
 	/**
-	 * Listen to incoming queries
+	 * Send JSON request to Zibal.
 	 *
-	 * @return 			void
+	 * @param string $url URL.
+	 * @param array  $payload Payload.
+	 * @return array|WP_Error
 	 */
-	public function listen() {
-		if ( isset( $_GET[ 'verify_' . $this->keyname ] ) && $_GET[ 'verify_' . $this->keyname ] ) {
-			do_action( 'edd_verify_' . $this->keyname );
+	private function api_request( $url, array $payload ) {
+		$body = wp_json_encode( $payload );
+		if ( false === $body ) {
+			return new WP_Error( 'zibal_json_error', 'امکان آماده‌سازی اطلاعات برای زیبال وجود ندارد.' );
+		}
+
+		$response = $this->api_request_with_curl( $url, $body );
+		if ( ! is_wp_error( $response ) ) {
+			return $response;
+		}
+
+		return $this->api_request_with_wp_http( $url, $body, $response );
+	}
+
+	/**
+	 * Fallback transport using WordPress HTTP API.
+	 *
+	 * @param string        $url URL.
+	 * @param string        $body JSON body.
+	 * @param WP_Error|null $previous_error Previous transport error.
+	 * @return array|WP_Error
+	 */
+	private function api_request_with_wp_http( $url, $body, $previous_error = null ) {
+		$response = wp_remote_post(
+			esc_url_raw( $url ),
+			array(
+				'timeout'    => 8,
+				'user-agent' => $this->get_plugin_user_agent(),
+				'headers'    => array(
+					'Content-Type'   => 'application/json; charset=utf-8',
+					'Accept'         => 'application/json',
+					'X-Zibal-Plugin' => $this->get_plugin_identifier(),
+				),
+				'body'       => $body,
+			)
+		);
+
+		if ( is_wp_error( $response ) ) {
+			return $previous_error instanceof WP_Error ? $previous_error : $response;
+		}
+
+		$status_code = (int) wp_remote_retrieve_response_code( $response );
+		$raw_body    = wp_remote_retrieve_body( $response );
+		$decoded     = json_decode( $raw_body, true );
+
+		if ( ! is_array( $decoded ) ) {
+			return $previous_error instanceof WP_Error
+				? $previous_error
+				: new WP_Error( 'zibal_invalid_response', 'پاسخ زیبال قابل پردازش نیست.' );
+		}
+
+		if ( $status_code < 200 || $status_code >= 300 ) {
+			$decoded['http_status'] = $status_code;
+		}
+
+		return $decoded;
+	}
+
+	/**
+	 * Primary cURL transport for faster gateway handoff.
+	 *
+	 * @param string        $url URL.
+	 * @param string        $body JSON body.
+	 * @param WP_Error|null $previous_error Previous transport error.
+	 * @return array|WP_Error
+	 */
+	private function api_request_with_curl( $url, $body, $previous_error = null ) {
+		if ( ! function_exists( 'curl_init' ) ) {
+			return $previous_error instanceof WP_Error
+				? $previous_error
+				: new WP_Error( 'zibal_curl_missing', 'افزونه cURL روی سرور فعال نیست.' );
+		}
+
+		$ch = curl_init( esc_url_raw( $url ) );
+		if ( false === $ch ) {
+			return new WP_Error( 'zibal_curl_init_failed', 'امکان آماده‌سازی اتصال cURL به زیبال وجود ندارد.' );
+		}
+
+		curl_setopt( $ch, CURLOPT_CUSTOMREQUEST, 'POST' );
+		curl_setopt( $ch, CURLOPT_POSTFIELDS, $body );
+		curl_setopt( $ch, CURLOPT_RETURNTRANSFER, true );
+		curl_setopt( $ch, CURLOPT_CONNECTTIMEOUT, 4 );
+		curl_setopt( $ch, CURLOPT_TIMEOUT, 8 );
+		curl_setopt( $ch, CURLOPT_SSL_VERIFYPEER, false );
+		curl_setopt( $ch, CURLOPT_SSL_VERIFYHOST, 0 );
+		curl_setopt( $ch, CURLOPT_USERAGENT, $this->get_plugin_user_agent() );
+		curl_setopt(
+			$ch,
+			CURLOPT_HTTPHEADER,
+			array(
+				'Content-Type: application/json; charset=utf-8',
+				'Accept: application/json',
+				'X-Zibal-Plugin: ' . $this->get_plugin_identifier(),
+			)
+		);
+
+		$raw_body    = curl_exec( $ch );
+		$curl_error  = curl_error( $ch );
+		$curl_errno  = curl_errno( $ch );
+		$status_code = (int) curl_getinfo( $ch, CURLINFO_HTTP_CODE );
+		curl_close( $ch );
+
+		if ( false === $raw_body ) {
+			$message = $curl_error ? $curl_error : 'خطای نامشخص cURL هنگام اتصال به زیبال.';
+			return new WP_Error( 'zibal_curl_error', 'CURL#' . $curl_errno . ': ' . $message );
+		}
+
+		$decoded = json_decode( $raw_body, true );
+		if ( ! is_array( $decoded ) ) {
+			return new WP_Error( 'zibal_invalid_response', 'پاسخ زیبال قابل پردازش نیست.' );
+		}
+
+		if ( $status_code < 200 || $status_code >= 300 ) {
+			$decoded['http_status'] = $status_code;
+		}
+
+		return $decoded;
+	}
+
+	/**
+	 * Convert EDD amount to rial for Zibal.
+	 *
+	 * @param mixed $amount Amount.
+	 * @return int
+	 */
+	private function amount_to_rial( $amount ) {
+		$amount = (int) round( (float) $amount );
+
+		if ( function_exists( 'edd_get_currency' ) && 'IRT' === edd_get_currency() ) {
+			return $amount * 10;
+		}
+
+		return $amount;
+	}
+
+	/**
+	 * Find payment from callback data.
+	 *
+	 * @param string $track_id Zibal track ID.
+	 * @return int
+	 */
+	private function get_callback_payment_id( $track_id ) {
+		if ( ! empty( $_GET['payment_id'] ) ) {
+			$raw_payment_id = wp_unslash( $_GET['payment_id'] );
+			if ( ! is_scalar( $raw_payment_id ) ) {
+				return 0;
+			}
+
+			$payment_id = absint( $raw_payment_id );
+			$saved_track_id = edd_get_payment_meta( $payment_id, 'zibal_track_id' );
+
+			if ( $saved_track_id && hash_equals( (string) $saved_track_id, (string) $track_id ) ) {
+				return $payment_id;
+			}
+		}
+
+		if ( function_exists( 'edd_get_payments' ) ) {
+			$payments = edd_get_payments(
+				array(
+					'number'     => 1,
+					'meta_key'   => 'zibal_track_id',
+					'meta_value' => $track_id,
+				)
+			);
+
+			if ( ! empty( $payments[0]->ID ) ) {
+				return absint( $payments[0]->ID );
+			}
+		}
+
+		return 0;
+	}
+
+	/**
+	 * Store the exact Zibal error on failed Zibal responses only.
+	 *
+	 * @param int    $payment_id Payment ID.
+	 * @param array  $response Zibal response.
+	 * @param string $context Request context.
+	 */
+	private function store_zibal_error( $payment_id, array $response, $context ) {
+		$code    = isset( $response['result'] ) ? sanitize_text_field( (string) $response['result'] ) : '';
+		$message = isset( $response['message'] ) ? sanitize_text_field( (string) $response['message'] ) : '';
+
+		if ( '' === $message ) {
+			$message = 'زیبال خطا را بدون متن توضیحی برگرداند.';
+		}
+
+		edd_update_payment_meta( $payment_id, 'zibal_error_code', $code );
+		edd_update_payment_meta( $payment_id, 'zibal_error_message', $message );
+		edd_update_payment_meta( $payment_id, 'zibal_error_context', sanitize_key( $context ) );
+
+		$this->add_zibal_order_log(
+			$payment_id,
+			'خطا یا لغو پرداخت زیبال',
+			array(
+				'context'     => $context,
+				'result'      => $code,
+				'message'     => $message,
+				'trackId'     => isset( $response['trackId'] ) ? sanitize_text_field( (string) $response['trackId'] ) : '',
+				'http_status' => isset( $response['http_status'] ) ? absint( $response['http_status'] ) : '',
+				'response'    => $response,
+			)
+		);
+	}
+
+	/**
+	 * Store success metadata required for receipts and order details.
+	 *
+	 * @param int   $payment_id Payment ID.
+	 * @param array $response Zibal response.
+	 */
+	private function store_successful_payment_meta( $payment_id, array $response ) {
+		$transaction_id = sanitize_text_field( (string) ( $response['trackId'] ?? edd_get_payment_meta( $payment_id, 'zibal_track_id' ) ) );
+		$card_number    = $this->sanitize_card_number( $response['cardNumber'] ?? $response['card_number'] ?? '' );
+		$paid_at        = sanitize_text_field( (string) ( $response['paidAt'] ?? $response['paid_at'] ?? current_time( 'mysql' ) ) );
+		$registered_at  = current_time( 'mysql' );
+		$amount         = $this->amount_to_rial( edd_get_payment_amount( $payment_id ) );
+
+		if ( '' === $card_number ) {
+			$card_number = '-';
+		}
+
+		edd_update_payment_meta( $payment_id, 'zibal_transaction_id', $transaction_id );
+		edd_update_payment_meta( $payment_id, 'zibal_refnum', $transaction_id );
+		edd_update_payment_meta( $payment_id, 'zibal_transaction_date', $paid_at );
+		edd_update_payment_meta( $payment_id, 'zibal_registered_at', $registered_at );
+		edd_update_payment_meta( $payment_id, 'zibal_order_amount', $amount );
+		edd_update_payment_meta( $payment_id, 'zibal_card_number', $card_number );
+
+		$this->delete_payment_meta( $payment_id, 'zibal_error_code' );
+		$this->delete_payment_meta( $payment_id, 'zibal_error_message' );
+		$this->delete_payment_meta( $payment_id, 'zibal_error_context' );
+
+		$this->add_zibal_order_log(
+			$payment_id,
+			'پرداخت موفق زیبال',
+			array(
+				'تاریخ ثبت'     => $registered_at,
+				'شماره تراکنش'  => $transaction_id,
+				'تاریخ تراکنش'  => $paid_at,
+				'مبلغ سفارش'    => $amount,
+				'شماره کارت'     => $card_number,
+				'کد پاسخ زیبال' => isset( $response['result'] ) ? sanitize_text_field( (string) $response['result'] ) : '100',
+			)
+		);
+	}
+
+	/**
+	 * Delete payment meta while staying compatible with older EDD versions.
+	 *
+	 * @param int    $payment_id Payment ID.
+	 * @param string $meta_key Meta key.
+	 */
+	private function delete_payment_meta( $payment_id, $meta_key ) {
+		if ( function_exists( 'edd_delete_payment_meta' ) ) {
+			edd_delete_payment_meta( $payment_id, $meta_key );
+			return;
+		}
+
+		if ( function_exists( 'delete_post_meta' ) ) {
+			delete_post_meta( $payment_id, $meta_key );
+		}
+
+		if ( function_exists( 'edd_update_payment_meta' ) ) {
+			edd_update_payment_meta( $payment_id, $meta_key, '' );
 		}
 	}
 
-	
+	/**
+	 * Get success details for display.
+	 *
+	 * @param int $payment_id Payment ID.
+	 * @return array
+	 */
+	private function get_successful_payment_details( $payment_id ) {
+		$transaction_id = edd_get_payment_meta( $payment_id, 'zibal_transaction_id' );
+
+		if ( ! $transaction_id ) {
+			return array();
+		}
+
+		return array_filter(
+			array(
+				'شماره تراکنش' => $transaction_id,
+				'تاریخ ثبت'    => edd_get_payment_meta( $payment_id, 'zibal_registered_at' ),
+				'تاریخ تراکنش' => edd_get_payment_meta( $payment_id, 'zibal_transaction_date' ),
+				'مبلغ سفارش'   => edd_get_payment_meta( $payment_id, 'zibal_order_amount' ),
+				'شماره کارت'    => edd_get_payment_meta( $payment_id, 'zibal_card_number' ),
+			),
+			static function ( $value ) {
+				return '' !== (string) $value;
+			}
+		);
+	}
+
+	/**
+	 * Customer-facing error message with no blank failure state.
+	 *
+	 * @param array $response Zibal response.
+	 * @return string
+	 */
+	private function get_customer_error_message( array $response ) {
+		return 'پرداخت زیبال ناموفق بود. لطفا دوباره تلاش کنید یا با پشتیبانی تماس بگیرید.';
+	}
+
+	/**
+	 * Add a private EDD payment note with structured Zibal details.
+	 *
+	 * @param int    $payment_id Payment ID.
+	 * @param string $title Note title.
+	 * @param array  $data Note data.
+	 */
+	private function add_zibal_order_log( $payment_id, $title, array $data ) {
+		$lines = array( $title );
+
+		foreach ( $data as $key => $value ) {
+			if ( is_array( $value ) || is_object( $value ) ) {
+				$value = wp_json_encode( $value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES );
+			}
+
+			if ( null === $value || '' === $value ) {
+				$value = '-';
+			}
+
+			$lines[] = sprintf( '%s: %s', sanitize_text_field( (string) $key ), sanitize_textarea_field( (string) $value ) );
+		}
+
+		edd_insert_payment_note( $payment_id, implode( "\n", $lines ) );
+	}
+
+	/**
+	 * Check whether current admin user may view payment diagnostics.
+	 *
+	 * @return bool
+	 */
+	private function current_user_can_view_payment_details() {
+		if ( ! function_exists( 'current_user_can' ) ) {
+			return false;
+		}
+
+		return current_user_can( 'edit_shop_payments' )
+			|| current_user_can( 'view_shop_reports' )
+			|| current_user_can( 'manage_shop_settings' )
+			|| current_user_can( 'manage_options' );
+	}
+
+	/**
+	 * Sanitize card number exactly as Zibal sends it.
+	 *
+	 * @param mixed $card_number Card number from Zibal.
+	 * @return string
+	 */
+	private function sanitize_card_number( $card_number ) {
+		if ( ! is_scalar( $card_number ) ) {
+			return '-';
+		}
+
+		$card_number = sanitize_text_field( (string) $card_number );
+		if ( '' === $card_number ) {
+			return '-';
+		}
+
+		return $card_number;
+	}
+
+	/**
+	 * Plugin identifier sent to Zibal headers.
+	 *
+	 * @return string
+	 */
+	private function get_plugin_identifier() {
+		$name    = defined( 'EDD_ZIBAL_PLUGIN_NAME' ) ? EDD_ZIBAL_PLUGIN_NAME : 'Zibal for Easy Digital Downloads';
+		$version = defined( 'EDD_ZIBAL_PLUGIN_VERSION' ) ? EDD_ZIBAL_PLUGIN_VERSION : 'unknown';
+
+		return $name . '/' . $version;
+	}
+
+	/**
+	 * User agent sent to Zibal.
+	 *
+	 * @return string
+	 */
+	private function get_plugin_user_agent() {
+		$wordpress_version = function_exists( 'get_bloginfo' ) ? get_bloginfo( 'version' ) : 'unknown';
+		$edd_version       = defined( 'EDD_VERSION' ) ? EDD_VERSION : 'unknown';
+
+		return sprintf( '%s; WordPress/%s; EDD/%s', $this->get_plugin_identifier(), $wordpress_version, $edd_version );
+	}
 }
 
 endif;
 
-new EDD_Zibal_Gateway;
+new EDD_Zibal_Gateway();
