@@ -70,8 +70,11 @@ class EDD_Zibal_Gateway {
 		$payment_id = $this->insert_payment( $purchase_data );
 
 		if ( ! $payment_id ) {
+			$selected_gateway = isset( $purchase_data['post_data']['edd-gateway'] )
+				? $purchase_data['post_data']['edd-gateway']
+				: $this->keyname;
 			edd_set_error( 'zibal_payment_error', 'امکان ثبت سفارش برای اتصال به درگاه زیبال وجود ندارد.' );
-			edd_send_back_to_checkout( '?payment-mode=' . rawurlencode( $purchase_data['post_data']['edd-gateway'] ?? $this->keyname ) );
+			edd_send_back_to_checkout( '?payment-mode=' . rawurlencode( $selected_gateway ) );
 			return;
 		}
 
@@ -91,7 +94,8 @@ class EDD_Zibal_Gateway {
 			return;
 		}
 
-		$amount   = $this->amount_to_rial( $purchase_data['price'] );
+		$currency = isset( $edd_options['currency'] ) ? sanitize_text_field( (string) $edd_options['currency'] ) : '';
+		$amount   = $this->amount_to_rial( $purchase_data['price'], $currency );
 		$callback = add_query_arg(
 			array(
 				'verify_' . $this->keyname => '1',
@@ -105,6 +109,7 @@ class EDD_Zibal_Gateway {
 			array(
 				'merchant'    => $merchant,
 				'amount'      => $amount,
+				'orderId'     => $payment_id,
 				'description' => sprintf( 'پرداخت شماره #%d', $payment_id ),
 				'callbackUrl' => $callback,
 			)
@@ -126,9 +131,29 @@ class EDD_Zibal_Gateway {
 			return;
 		}
 
-		if ( isset( $response['result'] ) && 100 === (int) $response['result'] && ! empty( $response['trackId'] ) ) {
+		if (
+			isset( $response['result'], $response['trackId'] )
+			&& is_scalar( $response['result'] )
+			&& is_scalar( $response['trackId'] )
+			&& 100 === (int) $response['result']
+			&& '' !== (string) $response['trackId']
+		) {
 			$track_id = sanitize_text_field( (string) $response['trackId'] );
-			edd_update_payment_meta( $payment_id, 'zibal_track_id', $track_id );
+			if ( ! $this->store_payment_request_context( $payment_id, $track_id, $amount, $merchant ) ) {
+				$this->add_zibal_order_log(
+					$payment_id,
+					'خطا در ذخیره اطلاعات امنیتی تراکنش زیبال',
+					array(
+						'context' => 'request',
+						'trackId' => $track_id,
+					)
+				);
+				edd_update_payment_status( $payment_id, 'failed' );
+				edd_set_error( 'zibal_context_error', 'امکان آماده‌سازی امن تراکنش وجود ندارد. لطفا دوباره تلاش کنید.' );
+				edd_send_back_to_checkout();
+				return;
+			}
+
 			edd_insert_payment_note( $payment_id, 'کاربر وارد درگاه زیبال شد. trackId: ' . $track_id );
 
 			$redirect = ! empty( $edd_options[ $this->keyname . '_zibaldirect' ] )
@@ -174,12 +199,31 @@ class EDD_Zibal_Gateway {
 			wp_die( esc_html__( 'رکورد پرداخت موردنظر وجود ندارد!', 'edd-zibal' ) );
 		}
 
+		$payment_gateway = isset( $payment->gateway ) && is_scalar( $payment->gateway )
+			? sanitize_key( (string) $payment->gateway )
+			: '';
+		if ( ! hash_equals( $this->keyname, $payment_gateway ) ) {
+			edd_set_error( 'zibal_gateway_mismatch', 'این سفارش متعلق به درگاه زیبال نیست.' );
+			edd_send_back_to_checkout();
+			return;
+		}
+
 		if ( 'complete' === $payment->status || 'publish' === $payment->status ) {
 			edd_send_to_success_page();
 			return;
 		}
 
 		$merchant = ! empty( $edd_options[ $this->keyname . '_merchant' ] ) ? sanitize_text_field( $edd_options[ $this->keyname . '_merchant' ] ) : '';
+		$local_context_validation = $this->validate_local_payment_context( $payment_id, $payment, $track_id, $merchant );
+		if ( is_wp_error( $local_context_validation ) ) {
+			$this->reject_verification_integrity(
+				$payment_id,
+				$local_context_validation->get_error_code(),
+				array( 'message' => $local_context_validation->get_error_message() )
+			);
+			return;
+		}
+
 		$response = $this->api_request(
 			'https://gateway.zibal.ir/v1/verify',
 			array(
@@ -209,14 +253,41 @@ class EDD_Zibal_Gateway {
 			return;
 		}
 
-		if ( isset( $response['result'] ) && 100 === (int) $response['result'] ) {
-			$this->store_successful_payment_meta( $payment_id, $response );
-
-			if ( defined( 'EDD_VERSION' ) && version_compare( EDD_VERSION, '2.1', '>=' ) && function_exists( 'edd_set_payment_transaction_id' ) ) {
-				edd_set_payment_transaction_id( $payment_id, sanitize_text_field( (string) ( $response['trackId'] ?? $track_id ) ) );
+		if ( isset( $response['result'] ) && is_scalar( $response['result'] ) && 100 === (int) $response['result'] ) {
+			$response_validation = $this->validate_successful_verify_response( $payment_id, $track_id, $response );
+			if ( is_wp_error( $response_validation ) ) {
+				$this->reject_verification_integrity(
+					$payment_id,
+					$response_validation->get_error_code(),
+					array( 'message' => $response_validation->get_error_message() )
+				);
+				return;
 			}
 
-			edd_update_payment_status( $payment_id, 'publish' );
+			$this->store_successful_payment_meta( $payment_id, $response, $track_id );
+
+			if ( defined( 'EDD_VERSION' ) && version_compare( EDD_VERSION, '2.1', '>=' ) && function_exists( 'edd_set_payment_transaction_id' ) ) {
+				edd_set_payment_transaction_id( $payment_id, $track_id );
+			}
+
+			$status_updated = edd_update_payment_status( $payment_id, 'publish' );
+			$payment_complete = function_exists( 'edd_is_payment_complete' ) && edd_is_payment_complete( $payment_id );
+			if ( ! $status_updated && ! $payment_complete ) {
+				edd_update_payment_meta( $payment_id, 'zibal_payment_state', 'status_update_failed' );
+				$this->add_zibal_order_log(
+					$payment_id,
+					'پرداخت در زیبال تایید شد اما تکمیل سفارش ناموفق بود',
+					array(
+						'context' => 'status_update',
+						'trackId' => $track_id,
+					)
+				);
+				edd_set_error( 'zibal_status_update_error', 'پرداخت تایید شد اما تکمیل سفارش انجام نشد. لطفا با پشتیبانی تماس بگیرید.' );
+				edd_send_back_to_checkout();
+				return;
+			}
+
+			edd_update_payment_meta( $payment_id, 'zibal_payment_state', 'complete' );
 			edd_send_to_success_page();
 			return;
 		}
@@ -260,7 +331,11 @@ class EDD_Zibal_Gateway {
 			return;
 		}
 
-		$payment_id = is_object( $payment ) ? absint( $payment->ID ?? 0 ) : absint( $payment );
+		if ( is_object( $payment ) ) {
+			$payment_id = isset( $payment->ID ) ? absint( $payment->ID ) : 0;
+		} else {
+			$payment_id = absint( $payment );
+		}
 		if ( ! $payment_id ) {
 			return;
 		}
@@ -497,7 +572,7 @@ class EDD_Zibal_Gateway {
 		$curl_error  = curl_error( $ch );
 		$curl_errno  = curl_errno( $ch );
 		$status_code = (int) curl_getinfo( $ch, CURLINFO_HTTP_CODE );
-		curl_close( $ch );
+		unset( $ch );
 
 		if ( false === $raw_body ) {
 			$message = $curl_error ? $curl_error : 'خطای نامشخص cURL هنگام اتصال به زیبال.';
@@ -519,13 +594,19 @@ class EDD_Zibal_Gateway {
 	/**
 	 * Convert EDD amount to rial for Zibal.
 	 *
-	 * @param mixed $amount Amount.
+	 * @param mixed  $amount Amount.
+	 * @param string $currency Currency code.
 	 * @return int
 	 */
-	private function amount_to_rial( $amount ) {
+	private function amount_to_rial( $amount, $currency = '' ) {
 		$amount = (int) round( (float) $amount );
+		$currency = sanitize_text_field( (string) $currency );
 
-		if ( function_exists( 'edd_get_currency' ) && 'IRT' === edd_get_currency() ) {
+		if ( '' === $currency && function_exists( 'edd_get_currency' ) ) {
+			$currency = sanitize_text_field( (string) edd_get_currency() );
+		}
+
+		if ( 'IRT' === $currency ) {
 			return $amount * 10;
 		}
 
@@ -571,6 +652,165 @@ class EDD_Zibal_Gateway {
 	}
 
 	/**
+	 * Store the immutable request context before redirecting to Zibal.
+	 *
+	 * @param int    $payment_id Payment ID.
+	 * @param string $track_id Zibal track ID.
+	 * @param int    $amount Requested amount in rial.
+	 * @param string $merchant Merchant code.
+	 * @return bool
+	 */
+	private function store_payment_request_context( $payment_id, $track_id, $amount, $merchant ) {
+		$merchant_fingerprint = hash( 'sha256', (string) $merchant );
+		$updates = array(
+			'zibal_track_id'            => sanitize_text_field( (string) $track_id ),
+			'zibal_requested_amount'    => $this->normalize_positive_integer( $amount ),
+			'zibal_request_order_id'    => absint( $payment_id ),
+			'zibal_merchant_fingerprint' => $merchant_fingerprint,
+			'zibal_payment_state'       => 'requested',
+		);
+
+		if ( ! $updates['zibal_requested_amount'] || '' === $updates['zibal_track_id'] ) {
+			return false;
+		}
+
+		foreach ( $updates as $meta_key => $meta_value ) {
+			if ( false === edd_update_payment_meta( $payment_id, $meta_key, $meta_value ) ) {
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	/**
+	 * Validate locally stored payment context before contacting Zibal.
+	 *
+	 * @param int    $payment_id Payment ID.
+	 * @param object $payment EDD payment object.
+	 * @param string $track_id Callback track ID.
+	 * @param string $merchant Current merchant code.
+	 * @return true|WP_Error
+	 */
+	private function validate_local_payment_context( $payment_id, $payment, $track_id, $merchant ) {
+		$saved_track_id = edd_get_payment_meta( $payment_id, 'zibal_track_id' );
+		if ( ! is_scalar( $saved_track_id ) || ! hash_equals( (string) $saved_track_id, (string) $track_id ) ) {
+			return new WP_Error( 'track_id_mismatch', 'trackId بازگشتی با تراکنش ذخیره‌شده مطابقت ندارد.' );
+		}
+
+		$payment_state = edd_get_payment_meta( $payment_id, 'zibal_payment_state' );
+		if ( 'requested' !== $payment_state ) {
+			return new WP_Error( 'invalid_payment_state', 'وضعیت محلی تراکنش برای تایید معتبر نیست.' );
+		}
+
+		$stored_order_id = absint( edd_get_payment_meta( $payment_id, 'zibal_request_order_id' ) );
+		if ( $payment_id !== $stored_order_id ) {
+			return new WP_Error( 'order_id_mismatch', 'شناسه سفارش ذخیره‌شده معتبر نیست.' );
+		}
+
+		$stored_merchant_fingerprint = edd_get_payment_meta( $payment_id, 'zibal_merchant_fingerprint' );
+		$current_merchant_fingerprint = hash( 'sha256', (string) $merchant );
+		if ( '' === $merchant || ! is_scalar( $stored_merchant_fingerprint ) || ! hash_equals( (string) $stored_merchant_fingerprint, $current_merchant_fingerprint ) ) {
+			return new WP_Error( 'merchant_mismatch', 'مرچنت‌کد فعلی با مرچنت تراکنش مطابقت ندارد.' );
+		}
+
+		$stored_amount  = $this->normalize_positive_integer( edd_get_payment_meta( $payment_id, 'zibal_requested_amount' ) );
+		$currency       = isset( $payment->currency ) && is_scalar( $payment->currency ) ? (string) $payment->currency : '';
+		$current_amount = $this->amount_to_rial( edd_get_payment_amount( $payment_id ), $currency );
+		if ( ! $stored_amount || $stored_amount !== $current_amount ) {
+			return new WP_Error( 'local_amount_mismatch', 'مبلغ فعلی سفارش با مبلغ ارسال‌شده به زیبال مطابقت ندارد.' );
+		}
+
+		return true;
+	}
+
+	/**
+	 * Validate a successful Zibal verify response against the request context.
+	 *
+	 * @param int    $payment_id Payment ID.
+	 * @param string $track_id Callback track ID.
+	 * @param array  $response Zibal response.
+	 * @return true|WP_Error
+	 */
+	private function validate_successful_verify_response( $payment_id, $track_id, array $response ) {
+		$stored_amount   = $this->normalize_positive_integer( edd_get_payment_meta( $payment_id, 'zibal_requested_amount' ) );
+		$verified_amount = isset( $response['amount'] ) && is_scalar( $response['amount'] )
+			? $this->normalize_positive_integer( $response['amount'] )
+			: 0;
+		if ( ! $stored_amount || $stored_amount !== $verified_amount ) {
+			return new WP_Error( 'verified_amount_mismatch', 'مبلغ تاییدشده زیبال با مبلغ تراکنش مطابقت ندارد.' );
+		}
+
+		if ( array_key_exists( 'trackId', $response ) ) {
+			if ( ! is_scalar( $response['trackId'] ) ) {
+				return new WP_Error( 'verified_track_id_invalid', 'trackId پاسخ تایید معتبر نیست.' );
+			}
+
+			$verified_track_id = sanitize_text_field( (string) $response['trackId'] );
+			if ( ! hash_equals( (string) $track_id, $verified_track_id ) ) {
+				return new WP_Error( 'verified_track_id_mismatch', 'trackId پاسخ تایید با callback مطابقت ندارد.' );
+			}
+		}
+
+		if ( array_key_exists( 'orderId', $response ) ) {
+			if ( ! is_scalar( $response['orderId'] ) || absint( $response['orderId'] ) !== $payment_id ) {
+				return new WP_Error( 'verified_order_id_mismatch', 'شناسه سفارش پاسخ تایید با سفارش محلی مطابقت ندارد.' );
+			}
+		}
+
+		return true;
+	}
+
+	/**
+	 * Reject a callback that violates payment-integrity checks.
+	 *
+	 * @param int    $payment_id Payment ID.
+	 * @param string $reason Rejection reason.
+	 * @param array  $details Safe diagnostic details.
+	 */
+	private function reject_verification_integrity( $payment_id, $reason, array $details = array() ) {
+		$reason = sanitize_key( $reason );
+		edd_update_payment_meta( $payment_id, 'zibal_payment_state', 'integrity_failed' );
+		edd_update_payment_meta( $payment_id, 'zibal_error_code', $reason );
+		edd_update_payment_meta( $payment_id, 'zibal_error_message', 'اطلاعات تایید پرداخت با سفارش مطابقت ندارد.' );
+		edd_update_payment_meta( $payment_id, 'zibal_error_context', 'verify_integrity' );
+
+		$this->add_zibal_order_log(
+			$payment_id,
+			'رد تایید پرداخت به دلیل مغایرت امنیتی',
+			array_merge(
+				array(
+					'context' => 'verify_integrity',
+					'reason'  => $reason,
+				),
+				$details
+			)
+		);
+
+		edd_update_payment_status( $payment_id, 'failed' );
+		edd_set_error( 'zibal_integrity_error', 'اطلاعات تایید پرداخت معتبر نیست. لطفا با پشتیبانی تماس بگیرید.' );
+		edd_send_back_to_checkout();
+	}
+
+	/**
+	 * Normalize an API or metadata amount to a positive integer.
+	 *
+	 * @param mixed $value Amount value.
+	 * @return int
+	 */
+	private function normalize_positive_integer( $value ) {
+		$normalized = filter_var(
+			$value,
+			FILTER_VALIDATE_INT,
+			array(
+				'options' => array( 'min_range' => 1 ),
+			)
+		);
+
+		return false === $normalized ? 0 : (int) $normalized;
+	}
+
+	/**
 	 * Store the exact Zibal error on failed Zibal responses only.
 	 *
 	 * @param int    $payment_id Payment ID.
@@ -606,15 +846,31 @@ class EDD_Zibal_Gateway {
 	/**
 	 * Store success metadata required for receipts and order details.
 	 *
-	 * @param int   $payment_id Payment ID.
-	 * @param array $response Zibal response.
+	 * @param int    $payment_id Payment ID.
+	 * @param array  $response Zibal response.
+	 * @param string $track_id Validated Zibal track ID.
 	 */
-	private function store_successful_payment_meta( $payment_id, array $response ) {
-		$transaction_id = sanitize_text_field( (string) ( $response['trackId'] ?? edd_get_payment_meta( $payment_id, 'zibal_track_id' ) ) );
-		$card_number    = $this->sanitize_card_number( $response['cardNumber'] ?? $response['card_number'] ?? '' );
-		$paid_at        = sanitize_text_field( (string) ( $response['paidAt'] ?? $response['paid_at'] ?? current_time( 'mysql' ) ) );
+	private function store_successful_payment_meta( $payment_id, array $response, $track_id ) {
+		$transaction_id = sanitize_text_field( (string) $track_id );
+		$card_number    = '';
+		$paid_at        = current_time( 'mysql' );
+
+		if ( isset( $response['cardNumber'] ) ) {
+			$card_number = $response['cardNumber'];
+		} elseif ( isset( $response['card_number'] ) ) {
+			$card_number = $response['card_number'];
+		}
+
+		if ( isset( $response['paidAt'] ) ) {
+			$paid_at = $response['paidAt'];
+		} elseif ( isset( $response['paid_at'] ) ) {
+			$paid_at = $response['paid_at'];
+		}
+
+		$card_number    = $this->sanitize_card_number( $card_number );
+		$paid_at        = sanitize_text_field( (string) $paid_at );
 		$registered_at  = current_time( 'mysql' );
-		$amount         = $this->amount_to_rial( edd_get_payment_amount( $payment_id ) );
+		$amount         = $this->normalize_positive_integer( edd_get_payment_meta( $payment_id, 'zibal_requested_amount' ) );
 
 		if ( '' === $card_number ) {
 			$card_number = '-';
