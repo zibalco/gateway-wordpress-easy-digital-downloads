@@ -503,6 +503,7 @@ class EDD_Zibal_Gateway {
 				'headers'    => array(
 					'Content-Type'   => 'application/json; charset=utf-8',
 					'Accept'         => 'application/json',
+					'Referer'        => $this->get_request_referer(),
 					'X-Zibal-Plugin' => $this->get_plugin_identifier(),
 				),
 				'body'       => $body,
@@ -564,6 +565,7 @@ class EDD_Zibal_Gateway {
 			array(
 				'Content-Type: application/json; charset=utf-8',
 				'Accept: application/json',
+				'Referer: ' . $this->get_request_referer(),
 				'X-Zibal-Plugin: ' . $this->get_plugin_identifier(),
 			)
 		);
@@ -589,6 +591,15 @@ class EDD_Zibal_Gateway {
 		}
 
 		return $decoded;
+	}
+
+	/**
+	 * Get the merchant site URL sent as the Zibal request Referer.
+	 *
+	 * @return string
+	 */
+	private function get_request_referer() {
+		return esc_url_raw( home_url( '/' ) );
 	}
 
 	/**
